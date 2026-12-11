@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Automatic grader: checks whether a circuit (JSON) implements a truth table (CSV/TSV).
-// Usage: node grader.js <circuit.json> <truth-table.csv|tsv> [--quiet]
-//        node grader.js <submissions-dir> <truth-table.csv|tsv> [--out grades.csv] [--max 10]
+// Usage: node grader.js <circuit.json> <truth-table.csv|tsv> [--quiet] [--allow-adder-bit-order-ambiguity]
+//        node grader.js <submissions-dir> <truth-table.csv|tsv> [--out grades.csv] [--max 10] [--allow-adder-bit-order-ambiguity]
 // Batch mode grades every file in the directory (student name = file name without its
 // extension, whatever the extension is) and writes a CSV: aluno,nota,comentario.
 // Exit codes: 0 = correct, 1 = incorrect, 2 = usage/input error.
@@ -38,6 +38,56 @@ function parseTable(text) {
     if (r.length !== header.length) throw new Error(`Linha ${i + 2} tem ${r.length} colunas; esperado ${header.length}.`);
   });
   return { header, rows: rows.map(r => r.map(parseBool)) };
+}
+
+function adderBitOrderTables(parsed) {
+  const names = ['a1', 'a2', 'b1', 'b2', 's1', 's2', 's3'];
+  const columns = {};
+  parsed.header.forEach((name, i) => {
+    const key = norm(name);
+    if (names.includes(key)) columns[key] = i;
+  });
+  if (parsed.header.length !== names.length || names.some(name => columns[name] === undefined)) {
+    throw new Error('A opção de ordem ambígua exige as colunas A1,A2,B1,B2,S1,S2,S3.');
+  }
+  if (parsed.rows.length !== 16) {
+    throw new Error('A tabela do somador deve conter exatamente 16 combinações de entrada.');
+  }
+
+  const byInputs = new Map();
+  for (const row of parsed.rows) {
+    const key = ['a1', 'a2', 'b1', 'b2'].map(name => Number(row[columns[name]])).join('');
+    if (byInputs.has(key)) throw new Error('A tabela do somador contém combinações de entrada repetidas.');
+    byInputs.set(key, row);
+  }
+  if (byInputs.size !== 16) throw new Error('A tabela do somador não cobre todas as combinações de entrada.');
+
+  const variants = [];
+  for (const swapA of [false, true]) {
+    for (const swapB of [false, true]) {
+      for (const swapOutput of [false, true]) {
+        const rows = parsed.rows.map(row => {
+          const input = {
+            a1: row[columns[swapA ? 'a2' : 'a1']],
+            a2: row[columns[swapA ? 'a1' : 'a2']],
+            b1: row[columns[swapB ? 'b2' : 'b1']],
+            b2: row[columns[swapB ? 'b1' : 'b2']]
+          };
+          const source = byInputs.get(['a1', 'a2', 'b1', 'b2'].map(name => Number(input[name])).join(''));
+          const output = {
+            s1: source[columns[swapOutput ? 's3' : 's1']],
+            s2: source[columns.s2],
+            s3: source[columns[swapOutput ? 's1' : 's3']]
+          };
+          const result = row.slice();
+          names.slice(4).forEach(name => { result[columns[name]] = output[name]; });
+          return result;
+        });
+        variants.push({ header: parsed.header, rows });
+      }
+    }
+  }
+  return variants;
 }
 
 // Splits the drawing into independent circuits. Batteries are shared sources and do
@@ -144,7 +194,7 @@ function check(c, table) {
 
 // Grades one parsed circuit against a parsed table.
 // Returns { circuits, results, passed } where results has one entry per independent circuit.
-function grade(circuit, parsed) {
+function gradeAgainstTable(circuit, parsed) {
   const circuits = findCircuits(circuit);
   const nCols = parsed.header.length;
   const results = circuits.map((c, idx) => {
@@ -171,6 +221,21 @@ function grade(circuit, parsed) {
   return { circuits, results, passed: results.some(r => r.ok) };
 }
 
+function grade(circuit, tables) {
+  let best = null;
+  for (let i = 0; i < tables.length; i++) {
+    const result = gradeAgainstTable(circuit, tables[i]);
+    if (result.passed) {
+      result.alternativeBitOrder = i > 0;
+      return result;
+    }
+    const wrong = result.results.reduce((total, r) => total + (r.best ? r.best.wrong.length : 0), 0);
+    if (!best || wrong < best.wrong) best = { result, wrong, index: i };
+  }
+  best.result.alternativeBitOrder = best.index > 0;
+  return best.result;
+}
+
 function loadCircuit(file) {
   const circuit = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (!circuit || !Array.isArray(circuit.components)) throw new Error('JSON de circuito inválido.');
@@ -195,6 +260,7 @@ function printSingle(g, quiet) {
   });
   if (g.circuits.length > 1) console.log(`AVISO: ${g.circuits.length} circuitos independentes encontrados no envio.`);
   console.log(g.passed ? 'RESULTADO: CORRETO' : 'RESULTADO: INCORRETO');
+  if (g.passed && g.alternativeBitOrder) console.log('ORDEM DOS BITS: interpretação alternativa aceita.');
 }
 
 function csvField(v) {
@@ -217,6 +283,7 @@ function comment(g, error) {
   else if (g.passed) {
     const k = g.results.findIndex(r => r.ok) + 1;
     parts.push(g.circuits.length > 1 ? `Correto (circuito ${k})` : 'Correto');
+    if (g.alternativeBitOrder) parts.push('interpretação alternativa da ordem dos bits');
   } else {
     parts.push('Incorreto: ' + g.results.map(r => (g.circuits.length > 1 ? `circuito ${r.idx + 1}: ` : '') + r.reason).join(' | '));
   }
@@ -224,15 +291,16 @@ function comment(g, error) {
   return parts.join('. ');
 }
 
-function batch(dir, tableFile, outFile, maxGrade) {
+function batch(dir, tableFile, outFile, maxGrade, allowAdderBitOrderAmbiguity) {
   const parsed = parseTable(fs.readFileSync(tableFile, 'utf8'));
+  const tables = allowAdderBitOrderAmbiguity ? adderBitOrderTables(parsed) : [parsed];
   const files = fs.readdirSync(dir, { withFileTypes: true })
     .filter(e => e.isFile() && !e.name.startsWith('.'))
     .map(e => e.name).sort((a, b) => a.localeCompare(b));
   const lines = ['aluno,nota,comentario'];
   for (const f of files) {
     let g = null, error = null;
-    try { g = grade(loadCircuit(path.join(dir, f)), parsed); } catch (e) { error = e.message; }
+    try { g = grade(loadCircuit(path.join(dir, f)), tables); } catch (e) { error = e.message; }
     const nota = g && g.passed ? maxGrade : 0;
     lines.push([studentName(f), nota, comment(g, error)].map(csvField).join(','));
   }
@@ -243,21 +311,26 @@ function batch(dir, tableFile, outFile, maxGrade) {
 
 function main() {
   const argv = process.argv.slice(2), args = [];
-  let quiet = false, outFile = null, maxGrade = 10;
+  let quiet = false, outFile = null, maxGrade = 10, allowAdderBitOrderAmbiguity = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--quiet') quiet = true;
     else if (argv[i] === '--out') outFile = argv[++i];
     else if (argv[i] === '--max') maxGrade = Number(argv[++i]);
+    else if (argv[i] === '--allow-adder-bit-order-ambiguity') allowAdderBitOrderAmbiguity = true;
     else args.push(argv[i]);
   }
   if (args.length !== 2 || !Number.isFinite(maxGrade) || (argv.includes('--out') && !outFile)) {
-    console.error('Uso: node grader.js <circuito.json> <tabela.csv|tsv> [--quiet]\n' +
-      '     node grader.js <diretorio-de-envios> <tabela.csv|tsv> [--out notas.csv] [--max 10]');
+    console.error('Uso: node grader.js <circuito.json> <tabela.csv|tsv> [--quiet] [--allow-adder-bit-order-ambiguity]\n' +
+      '     node grader.js <diretorio-de-envios> <tabela.csv|tsv> [--out notas.csv] [--max 10] [--allow-adder-bit-order-ambiguity]');
     return 2;
   }
   try {
-    if (fs.statSync(args[0]).isDirectory()) return batch(args[0], args[1], outFile, maxGrade);
-    const g = grade(loadCircuit(args[0]), parseTable(fs.readFileSync(args[1], 'utf8')));
+    if (fs.statSync(args[0]).isDirectory()) {
+      return batch(args[0], args[1], outFile, maxGrade, allowAdderBitOrderAmbiguity);
+    }
+    const parsed = parseTable(fs.readFileSync(args[1], 'utf8'));
+    const tables = allowAdderBitOrderAmbiguity ? adderBitOrderTables(parsed) : [parsed];
+    const g = grade(loadCircuit(args[0]), tables);
     printSingle(g, quiet);
     return g.passed ? 0 : 1;
   } catch (e) {
